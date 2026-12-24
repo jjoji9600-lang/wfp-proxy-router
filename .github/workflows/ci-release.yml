@@ -1,0 +1,128 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download official WinDivert 2.2.2 and build
+        shell: pwsh
+        run: |
+          .\scripts\build.ps1 -DownloadWinDivert
+
+      - name: Run unit tests (with local mock SOCKS5 E2E)
+        shell: pwsh
+        run: |
+          python -c @"
+          import socket, subprocess, threading, time, sys
+          echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          echo_srv.bind(('127.0.0.1', 34098))
+          echo_srv.listen(16)
+          stop = threading.Event()
+          def serve_echo():
+              echo_srv.settimeout(0.2)
+              while not stop.is_set():
+                  try:
+                      c, _ = echo_srv.accept()
+                  except OSError:
+                      continue
+                  def handle(conn):
+                      with conn:
+                          while True:
+                              d = conn.recv(4096)
+                              if not d:
+                                  break
+                              conn.sendall(d)
+                  threading.Thread(target=handle, args=(c,), daemon=True).start()
+          threading.Thread(target=serve_echo, daemon=True).start()
+          mock = subprocess.Popen(
+              [sys.executable, r'scripts/mock_socks5.py',
+               '--port', '34099', '--remap-host', '127.0.0.1', '--remap-port', '34098'],
+              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+          )
+          rc = 1
+          try:
+              time.sleep(0.5)
+              proc = subprocess.run(
+                  [r'build/unit_tests.exe', '--socks5', '127.0.0.1', '34099', 'demo.example.com', '443'],
+                  capture_output=True, text=True, encoding='utf-8'
+              )
+              print(proc.stdout, end='')
+              if proc.stderr:
+                  print('STDERR:', proc.stderr, end='')
+              rc = proc.returncode
+          finally:
+              stop.set()
+              mock.terminate()
+              try:
+                  mock.communicate(timeout=3)
+              except subprocess.TimeoutExpired:
+                  mock.kill()
+              echo_srv.close()
+          sys.exit(rc)
+          "@
+
+      - name: Package win64 release archive
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+              $env:GITHUB_REF_NAME
+          } else {
+              'sha-' + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $stage = Join-Path $env:RUNNER_TEMP "wfp-proxy-router-$ver"
+          $dist = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+          foreach ($f in @('WfpProxyUI.exe', 'wfp_proxy_poc.exe', 'unit_tests.exe', 'WinDivert.dll', 'WinDivert64.sys')) {
+              Copy-Item -Force (Join-Path 'build' $f) $stage
+          }
+          Copy-Item -Force 'README.md' $stage
+          Copy-Item -Force 'LICENSE' $stage
+          $zipName = "wfp-proxy-router-$ver-win64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Encoding Ascii
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wfp-proxy-router-${{ steps.pkg.outputs.version }}-win64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
