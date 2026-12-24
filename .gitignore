@@ -1,0 +1,23 @@
+# 构建产物与临时文件
+build/
+third_party/
+dist/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.sys
+*.zip
+
+# 本地配置与缓存
+config.json
+__pycache__/
+*.pyc
+.vscode/
+.vs/
+
+# 旧版 PoC 单测（已由 unit_tests.cpp 完整取代）
+src/test_core.cpp
