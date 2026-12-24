@@ -86,12 +86,11 @@ inline bool ValidateConfig(const AppConfig& cfg, std::string& errMsg) {
         errMsg = "本地监听端口不能与上游代理端口相同。";
         return false;
     }
-    if (SplitRuleTokens(cfg.processesText).empty()) {
-        errMsg = "目标进程白名单不能为空。";
-        return false;
-    }
-    if (SplitRuleTokens(cfg.domainsText).empty()) {
-        errMsg = "代理域名规则不能为空（如需全部走代理请填 *）。";
+    // 支持 OR 模式：仅填进程 / 仅填域名 / 两者都填 / 全空但开启全量观测
+    const bool hasProc = !SplitRuleTokens(cfg.processesText).empty();
+    const bool hasDomain = !SplitRuleTokens(cfg.domainsText).empty();
+    if (!hasProc && !hasDomain && !cfg.logAllConnections) {
+        errMsg = "请至少填写代理进程或代理域名，或开启“记录所有进程请求”进入纯观测模式。";
         return false;
     }
     return true;

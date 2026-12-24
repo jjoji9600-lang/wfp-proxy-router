@@ -127,6 +127,7 @@ struct NatEntryV4 {
     uint16_t origDstPortHost = 0;
     uint32_t pid = 0;
     std::string processName;
+    bool processMatched = false;  // SYN 阶段是否命中「代理进程」规则
     uint64_t lastSeenMs = 0;
 };
 
@@ -155,6 +156,7 @@ struct NatEntryV6 {
     uint16_t origDstPortHost = 0;
     uint32_t pid = 0;
     std::string processName;
+    bool processMatched = false;  // SYN 阶段是否命中「代理进程」规则
     uint64_t lastSeenMs = 0;
 };
 

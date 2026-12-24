@@ -63,21 +63,30 @@ public:
         return rules_.ShouldIntercept(pid, baseNameLower);
     }
 
+    // 判断是否为被排除进程（自身 PID 或 Clash/Mihomo 等代理内核，线程安全）
+    bool IsExcluded(uint32_t pid, const std::string& baseNameLower) const {
+        std::shared_lock<std::shared_mutex> lock(ruleMutex_);
+        return rules_.IsExcluded(pid, baseNameLower);
+    }
+
+    // 纯函数：构造 WINDIVERT_LAYER_SOCKET 合法过滤表达式（注意 SOCKET 层使用 remotePort 而非 udp.DstPort）
+    static std::string BuildSocketLayerFilter(bool enableIpv6, bool trackUdp443) {
+        if (enableIpv6) {
+            return trackUdp443
+                ? "outbound and (tcp or (udp and remotePort == 443))"
+                : "outbound and tcp";
+        }
+        return trackUdp443
+            ? "outbound and ip and (tcp or (udp and remotePort == 443))"
+            : "outbound and ip and tcp";
+    }
+
     // 启动 SOCKET 层只读嗅探线程（非致命失败：若失败仍可完全依赖系统表兜底）
     bool Start(bool enableIpv6, bool trackUdp443) {
         if (running_.exchange(true)) {
             return true;
         }
-        std::string filter;
-        if (enableIpv6) {
-            filter = trackUdp443
-                ? "outbound and (tcp or (udp and udp.DstPort == 443))"
-                : "outbound and tcp";
-        } else {
-            filter = trackUdp443
-                ? "outbound and ip and (tcp or (udp and udp.DstPort == 443))"
-                : "outbound and ip and tcp";
-        }
+        const std::string filter = BuildSocketLayerFilter(enableIpv6, trackUdp443);
 
         socketHandle_ = WinDivertOpen(
             filter.c_str(),

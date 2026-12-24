@@ -185,11 +185,19 @@ void PostLog(const std::string& msg) {
 
 void AppendLogLineUi(const std::string& utf8Line) {
     if (!g_editLog || !IsWindow(g_editLog)) return;
+    constexpr size_t kMaxLogChars = 64000;
+    constexpr size_t kKeepLogChars = 32000;
     const int curLen = GetWindowTextLengthW(g_editLog);
-    // 日志超过 120K 字符时自动裁掉前半段，防止内存持续增长
-    if (curLen > 120000) {
-        SendMessageW(g_editLog, EM_SETSEL, 0, 60000);
-        SendMessageW(g_editLog, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
+    // 日志超过 64K 字符时按整行边界裁剪至最近 32K，避免半行截断或撑爆控件上限
+    if (curLen > static_cast<int>(kMaxLogChars)) {
+        std::wstring buf(static_cast<size_t>(curLen) + 1, L'\0');
+        const int copied = GetWindowTextW(g_editLog, &buf[0], curLen + 1);
+        buf.resize(static_cast<size_t>(copied));
+        const size_t cutPos = ComputeLogTrimPos(buf, kMaxLogChars, kKeepLogChars);
+        if (cutPos > 0) {
+            SendMessageW(g_editLog, EM_SETSEL, 0, static_cast<LPARAM>(cutPos));
+            SendMessageW(g_editLog, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
+        }
     }
     std::wstring lineW = Utf8ToWide(utf8Line + "\r\n");
     const int endPos = GetWindowTextLengthW(g_editLog);
@@ -451,11 +459,11 @@ void LayoutMainControls(int cw, int ch) {
     MoveWindow(g_lblListen, pad + 428, pad + 26, 100, 22, TRUE);
     MoveWindow(g_editListen, pad + 528, pad + 23, 78, 26, TRUE);
 
-    MoveWindow(g_chkIpv6, pad + 14, pad + 58, 92, 22, TRUE);
-    MoveWindow(g_chkQuic, pad + 112, pad + 58, 222, 22, TRUE);
-    MoveWindow(g_chkPriv, pad + 342, pad + 58, 112, 22, TRUE);
-    MoveWindow(g_chkLogAll, pad + 462, pad + 58, 138, 22, TRUE);
-    MoveWindow(g_chkVerbose, pad + 608, pad + 58, 112, 22, TRUE);
+    MoveWindow(g_chkIpv6, pad + 14, pad + 58, 96, 22, TRUE);
+    MoveWindow(g_chkQuic, pad + 116, pad + 58, 212, 22, TRUE);
+    MoveWindow(g_chkPriv, pad + 334, pad + 58, 120, 22, TRUE);
+    MoveWindow(g_chkLogAll, pad + 460, pad + 58, 148, 22, TRUE);
+    MoveWindow(g_chkVerbose, pad + 614, pad + 58, 128, 22, TRUE);
 
     // 中部规则区（左右双栏）与底部日志区按比例分配
     const int btnRowH = 34;
@@ -510,7 +518,7 @@ void CreateMainControls(HWND hWnd) {
 
     g_chkIpv6 = CreateWindowExW(0, L"BUTTON", L"支持 IPv6", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                 0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_IPV6), g_hInst, nullptr);
-    g_chkQuic = CreateWindowExW(0, L"BUTTON", L"拦截目标进程 UDP 443 (禁用 QUIC)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+    g_chkQuic = CreateWindowExW(0, L"BUTTON", L"禁用目标 QUIC (UDP 443)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                 0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_BLOCK_QUIC), g_hInst, nullptr);
     g_chkPriv = CreateWindowExW(0, L"BUTTON", L"包含私网地址", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                 0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_INCLUDE_PRIV), g_hInst, nullptr);
@@ -519,7 +527,7 @@ void CreateMainControls(HWND hWnd) {
     g_chkVerbose = CreateWindowExW(0, L"BUTTON", L"详细调试日志", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                    0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_VERBOSE), g_hInst, nullptr);
 
-    g_grpProc = CreateWindowExW(0, L"BUTTON", L"目标进程白名单（每行或逗号分隔，支持 # 注释）",
+    g_grpProc = CreateWindowExW(0, L"BUTTON", L"代理进程（该进程全部流量走代理，与右侧为“或”关系）",
                                 WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
                                 0, 0, 0, 0, hWnd, nullptr, g_hInst, nullptr);
     g_btnPickProc = CreateWindowExW(0, L"BUTTON", L"选择运行进程...", WS_CHILD | WS_VISIBLE,
@@ -528,7 +536,7 @@ void CreateMainControls(HWND hWnd) {
                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                                  0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_EDIT_PROCESSES), g_hInst, nullptr);
 
-    g_grpDom = CreateWindowExW(0, L"BUTTON", L"代理域名规则（命中走代理，否则直连；* 为全部）",
+    g_grpDom = CreateWindowExW(0, L"BUTTON", L"代理域名（任意进程访问均走代理，与左侧为“或”关系）",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
                                0, 0, 0, 0, hWnd, nullptr, g_hInst, nullptr);
     g_editDom = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -564,6 +572,12 @@ void CreateMainControls(HWND hWnd) {
     SendMessageW(g_editProc, WM_SETFONT, reinterpret_cast<WPARAM>(g_monoFont), TRUE);
     SendMessageW(g_editDom, WM_SETFONT, reinterpret_cast<WPARAM>(g_monoFont), TRUE);
     SendMessageW(g_editLog, WM_SETFONT, reinterpret_cast<WPARAM>(g_monoFont), TRUE);
+
+    // 显式提高 EDIT 控件文本上限至 256K 字符，彻底解决 Win32 默认 30KB 满额后日志不再刷新的问题
+    constexpr WPARAM kEditLimitChars = 262144;
+    SendMessageW(g_editProc, EM_SETLIMITTEXT, kEditLimitChars, 0);
+    SendMessageW(g_editDom, EM_SETLIMITTEXT, kEditLimitChars, 0);
+    SendMessageW(g_editLog, EM_SETLIMITTEXT, kEditLimitChars, 0);
 }
 
 void CopyLogToClipboard(HWND hWnd) {
@@ -621,7 +635,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 760;
+            mmi->ptMinTrackSize.x = 820;
             mmi->ptMinTrackSize.y = 540;
             return 0;
         }
@@ -812,7 +826,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     }
     RegisterClassExW(&wc);
 
-    std::wstring title = L"WFP 透明引流工具 (WinDivert + 进程/域名分流)";
+    std::wstring title = L"WFP 透明引流工具 v0.3.0 (进程 OR 域名分流)";
     if (g_isAdmin) {
         title += L" - [管理员]";
     }

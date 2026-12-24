@@ -98,6 +98,23 @@ inline std::string FormatRequestLogLine(const RequestRecord& rec) {
     return oss.str();
 }
 
+// 纯函数：计算日志框超过 maxChars 时的整行对齐裁剪偏移（保留末尾约 keepChars 字符）
+// 未超限时返回 0；找不到换行符时按目标偏移兜底裁剪，防止单超长行卡死日志框
+inline size_t ComputeLogTrimPos(const std::wstring& text, size_t maxChars, size_t keepChars) {
+    if (text.size() <= maxChars) {
+        return 0;
+    }
+    const size_t targetCut = (text.size() > keepChars) ? (text.size() - keepChars) : text.size();
+    if (targetCut > 0 && text[targetCut - 1] == L'\n') {
+        return targetCut;
+    }
+    const size_t nl = text.find(L'\n', targetCut);
+    if (nl != std::wstring::npos && nl + 1 < text.size()) {
+        return nl + 1;
+    }
+    return targetCut;
+}
+
 // 线程安全 CSV 请求记录器：新文件自动写 UTF-8 BOM 与表头，已有文件追加不重复写表头
 class RequestRecorder {
 public:

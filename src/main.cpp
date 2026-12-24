@@ -36,14 +36,16 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
 
 void PrintUsage() {
     std::cout <<
-        "WFP 透明引流工具 CLI (WinDivert + IPv4/IPv6 + QUIC回落 + 进程/域名分流)\n"
+        "WFP 透明引流工具 CLI (WinDivert + IPv4/IPv6 + QUIC回落 + 进程 OR 域名分流)\n"
         "用法:\n"
-        "  wfp_proxy_poc.exe --process <list> --domains <list> [选项]\n"
+        "  wfp_proxy_poc.exe [--process <list>] [--domains <list>] [选项]\n"
         "  wfp_proxy_poc.exe --config <config.json>\n\n"
+        "说明:\n"
+        "  进程与域名为“或”关系：命中进程则该进程全部流量走代理；命中域名则任意非排除进程访问均走代理。\n\n"
         "参数:\n"
         "  --config <path>      从 JSON 配置文件加载参数\n"
-        "  --process <list>     目标进程名白名单（逗号分隔，如 curl.exe,python.exe）\n"
-        "  --domains <list>     代理域名列表（逗号分隔或 *；支持子域后缀匹配）\n"
+        "  --process <list>     代理进程名列表（逗号分隔，该进程全部流量走代理）\n"
+        "  --domains <list>     代理域名列表（逗号分隔或 *，任意进程访问均走代理）\n"
         "  --proxy <ip:port>    上游 SOCKS5 代理地址（默认 127.0.0.1:9988）\n"
         "  --listen-port <port> 本地透明监听端口（默认 34010）\n"
         "  --no-ipv6            禁用 IPv6 TCP 重定向（默认开启）\n"
@@ -59,6 +61,8 @@ bool ParseCliArgs(int argc, char* argv[], AppConfig& cfg, std::string& recordFil
     showHelp = false;
     recordFile.clear();
     bool loadedConfig = false;
+    bool hasProcArg = false;
+    bool hasDomArg = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -73,8 +77,10 @@ bool ParseCliArgs(int argc, char* argv[], AppConfig& cfg, std::string& recordFil
             loadedConfig = true;
         } else if (arg == "--process" && i + 1 < argc) {
             cfg.processesText = argv[++i];
+            hasProcArg = true;
         } else if (arg == "--domains" && i + 1 < argc) {
             cfg.domainsText = argv[++i];
+            hasDomArg = true;
         } else if (arg == "--proxy" && i + 1 < argc) {
             if (!ParseHostPort(argv[++i], cfg.proxyHost, cfg.proxyPort)) {
                 std::cerr << "[ERR] 无效的 --proxy 格式，应为 ip:port\n";
@@ -106,17 +112,9 @@ bool ParseCliArgs(int argc, char* argv[], AppConfig& cfg, std::string& recordFil
         }
     }
     if (!loadedConfig) {
-        // 未传入 --config 时必须显式指定进程和域名，避免误启动默认规则
-        bool hasProc = false;
-        bool hasDom = false;
-        for (int i = 1; i < argc; ++i) {
-            if (std::string(argv[i]) == "--process") hasProc = true;
-            if (std::string(argv[i]) == "--domains") hasDom = true;
-        }
-        if (!hasProc || !hasDom) {
-            std::cerr << "[ERR] 必须指定 --config，或同时指定 --process 与 --domains。\n";
-            return false;
-        }
+        // 未传入 --config 时清空未显式传入的默认示例项，避免误把示例规则当成生效规则
+        if (!hasProcArg) cfg.processesText.clear();
+        if (!hasDomArg) cfg.domainsText.clear();
     }
     return true;
 }

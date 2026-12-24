@@ -87,4 +87,48 @@ private:
     std::unordered_set<std::string> excludedNames_;
 };
 
+// OR（或关系）路由决策结果：
+//   - 命中进程规则：该进程的所有流量走代理（无论是否有域名、域名是什么）
+//   - 命中域名规则：任意非排除进程访问该域名走代理
+//   - 两者均命中：ProxyByBoth
+//   - 均未命中：Direct
+enum class RouteDecision {
+    Direct = 0,
+    ProxyByProcess = 1,
+    ProxyByDomain = 2,
+    ProxyByBoth = 3
+};
+
+// 纯函数：计算「进程 OR 域名」路由决策
+inline RouteDecision DecideRoute(bool processMatched,
+                                 bool hasDomain,
+                                 bool domainMatched,
+                                 bool domainMatchAll) {
+    const bool byDomain = domainMatchAll || (hasDomain && domainMatched);
+    if (processMatched && byDomain) {
+        return RouteDecision::ProxyByBoth;
+    }
+    if (processMatched) {
+        return RouteDecision::ProxyByProcess;
+    }
+    if (byDomain) {
+        return RouteDecision::ProxyByDomain;
+    }
+    return RouteDecision::Direct;
+}
+
+inline const char* RouteDecisionAction(RouteDecision d) {
+    switch (d) {
+        case RouteDecision::ProxyByProcess: return "PROXY:PROC";
+        case RouteDecision::ProxyByDomain:  return "PROXY:DOMAIN";
+        case RouteDecision::ProxyByBoth:    return "PROXY:BOTH";
+        case RouteDecision::Direct:
+        default:                            return "DIRECT";
+    }
+}
+
+inline bool IsProxyDecision(RouteDecision d) {
+    return d != RouteDecision::Direct;
+}
+
 }  // namespace wfp_poc

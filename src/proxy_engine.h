@@ -103,6 +103,7 @@ public:
                      bool verbose) {
         tracker_.UpdateTargetProcesses(processesText);
         tracker_.SetVerbose(verbose);
+        bool hasDomain = false;
         {
             std::unique_lock<std::shared_mutex> lock(cfgMutex_);
             cfg_.processesText = processesText;
@@ -111,7 +112,9 @@ public:
             cfg_.logAllConnections = logAllConnections;
             cfg_.verbose = verbose;
             matcher_.LoadFromText(domainsText);
+            hasDomain = matcher_.IsMatchAll() || !matcher_.Rules().empty();
         }
+        hasDomainRules_.store(hasDomain);
         includePrivate_.store(includePrivate);
         logAllConnections_.store(logAllConnections);
         verbose_.store(verbose);
@@ -170,6 +173,7 @@ public:
             std::unique_lock<std::shared_mutex> lock(cfgMutex_);
             cfg_ = cfg;
             matcher_.LoadFromText(cfg.domainsText);
+            hasDomainRules_.store(matcher_.IsMatchAll() || !matcher_.Rules().empty());
             recPath = recordFilePath_;
         }
 
@@ -227,7 +231,7 @@ public:
         }
 
         std::ostringstream banner;
-        banner << "[INFO] 引流引擎已启动 | 过滤: " << filter
+        banner << "[INFO] 引流引擎已启动 (规则: 进程 OR 域名) | 过滤: " << filter
                << " | 上游 SOCKS5: " << cfg.proxyHost << ":" << cfg.proxyPort
                << " | 本地监听: :" << cfg.listenPort
                << " | IPv6=" << (effectiveIpv6 ? "开" : "关")
@@ -399,7 +403,7 @@ private:
         ~ActiveConnGuard() { --counter; }
     };
 
-    // 统一处理被重定向进来的 IPv4 / IPv6 客户端连接
+    // 统一处理被重定向进来的 IPv4 / IPv6 客户端连接（执行「进程 OR 域名」决策）
     void HandleAcceptedConnection(SOCKET clientSock,
                                   bool isIpv6,
                                   const std::string& remoteIpStr,
@@ -407,7 +411,8 @@ private:
                                   const Ipv6Bytes& remoteIpV6,
                                   uint16_t origDstPort,
                                   uint32_t pid,
-                                  const std::string& procName) {
+                                  const std::string& procName,
+                                  bool processMatched) {
         SocketGuard clientGuard{clientSock};
         ActiveConnGuard connGuard{activeConns_};
 
@@ -433,13 +438,15 @@ private:
 
         std::string proxyHost;
         uint16_t proxyPort = 0;
-        bool hitProxy = false;
+        RouteDecision decision = RouteDecision::Direct;
         {
             std::shared_lock<std::shared_mutex> lock(cfgMutex_);
             proxyHost = cfg_.proxyHost;
             proxyPort = cfg_.proxyPort;
-            hitProxy = hasDomain ? matcher_.Match(host) : matcher_.IsMatchAll();
+            const bool domainHit = hasDomain && matcher_.Match(host);
+            decision = DecideRoute(processMatched, hasDomain, domainHit, matcher_.IsMatchAll());
         }
+        const bool hitProxy = IsProxyDecision(decision);
 
         SOCKET upstream = INVALID_SOCKET;
         std::string errMsg;
@@ -462,7 +469,7 @@ private:
         } else if (hitProxy) {
             suffix = " -> SOCKS5 " + proxyHost + ":" + std::to_string(proxyPort);
         }
-        RecordAndLog(hitProxy ? "PROXY" : "DIRECT",
+        RecordAndLog(RouteDecisionAction(decision),
                      procName, pid,
                      hasDomain ? host : "",
                      remoteIpStr, origDstPort,
@@ -504,7 +511,7 @@ private:
             Ipv6Bytes unused{};
             std::thread([this, clientSock, ipStr, remoteIpNet, unused, entry]() {
                 HandleAcceptedConnection(clientSock, false, ipStr, remoteIpNet, unused,
-                                         entry.origDstPortHost, entry.pid, entry.processName);
+                                         entry.origDstPortHost, entry.pid, entry.processName, entry.processMatched);
             }).detach();
         }
     }
@@ -529,7 +536,7 @@ private:
             const std::string ipStr = FormatIpv6(remoteIp);
             std::thread([this, clientSock, ipStr, remoteIp, entry]() {
                 HandleAcceptedConnection(clientSock, true, ipStr, 0, remoteIp,
-                                         entry.origDstPortHost, entry.pid, entry.processName);
+                                         entry.origDstPortHost, entry.pid, entry.processName, entry.processMatched);
             }).detach();
         }
     }
@@ -568,17 +575,19 @@ private:
                                        &ipHdr, &ipv6Hdr, nullptr, nullptr, nullptr,
                                        &tcpHdr, &udpHdr, &payloadPtr, &payloadLen, nullptr, nullptr);
 
-            // 分支 A：UDP 443 (QUIC) 拦截，仅丢弃命中目标进程的包，促使回落 TCP 443 SNI 分流
+            // 分支 A：UDP 443 (QUIC) 拦截（OR 模式：命中代理进程 OR 配有域名规则时拦截非排除进程）
             if (udpHdr != nullptr && ntohs(udpHdr->DstPort) == 443) {
                 uint32_t pid = 0;
                 std::string procName;
                 std::string dstIpStr;
-                bool matchedProc = false;
+                bool dropQuic = false;
+                const bool needDomainFallback = hasDomainRules_.load();
                 if (ipHdr != nullptr) {
                     if (includePrivate_.load() || !IsPrivateOrSpecialIpv4(ipHdr->DstAddr)) {
                         if (tracker_.LookupProcessV4(IPPROTO_UDP, ipHdr->SrcAddr, ntohs(udpHdr->SrcPort), pid, procName) &&
-                            tracker_.ShouldIntercept(pid, procName)) {
-                            matchedProc = true;
+                            pid != 0 && pid != selfPid_ && !tracker_.IsExcluded(pid, procName) &&
+                            (tracker_.ShouldIntercept(pid, procName) || needDomainFallback)) {
+                            dropQuic = true;
                             dstIpStr = FormatIpv4(ipHdr->DstAddr);
                         }
                     }
@@ -588,13 +597,14 @@ private:
                     std::memcpy(dstIp.data(), ipv6Hdr->DstAddr, 16);
                     if (includePrivate_.load() || !IsPrivateOrSpecialIpv6(dstIp)) {
                         if (tracker_.LookupProcessV6(IPPROTO_UDP, srcIp, ntohs(udpHdr->SrcPort), pid, procName) &&
-                            tracker_.ShouldIntercept(pid, procName)) {
-                            matchedProc = true;
+                            pid != 0 && pid != selfPid_ && !tracker_.IsExcluded(pid, procName) &&
+                            (tracker_.ShouldIntercept(pid, procName) || needDomainFallback)) {
+                            dropQuic = true;
                             dstIpStr = FormatIpv6(dstIp);
                         }
                     }
                 }
-                if (matchedProc) {
+                if (dropQuic) {
                     ++quicDropCount_;
                     RecordAndLog("QUIC-DROP", procName, pid, "", dstIpStr, 443, "UDP");
                     // 直接不调用 WinDivertSend，即丢弃该包
@@ -646,20 +656,24 @@ private:
                             uint32_t pid = 0;
                             std::string procName;
                             if (tracker_.LookupProcessV4(IPPROTO_TCP, localIpNet, clientPort, pid, procName) &&
-                                tracker_.ShouldIntercept(pid, procName)) {
-                                natV4_.Upsert({remoteIpNet, clientPort},
-                                              {localIpNet, origDstPort, pid, procName, nowMs});
-                                if (verbose_.load()) {
-                                    EmitLog("[NAT4+] " + procName + " (pid=" + std::to_string(pid) + ") " +
-                                            FormatIpv4(localIpNet) + ":" + std::to_string(clientPort) +
-                                            " -> " + FormatIpv4(remoteIpNet) + ":" + std::to_string(origDstPort));
+                                pid != 0 && pid != selfPid_ && !tracker_.IsExcluded(pid, procName)) {
+                                const bool procHit = tracker_.ShouldIntercept(pid, procName);
+                                if (procHit || hasDomainRules_.load()) {
+                                    natV4_.Upsert({remoteIpNet, clientPort},
+                                                  {localIpNet, origDstPort, pid, procName, procHit, nowMs});
+                                    if (verbose_.load()) {
+                                        EmitLog("[NAT4+] " + procName + " (pid=" + std::to_string(pid) + ") " +
+                                                (procHit ? "[PROC] " : "[DOM-CHECK] ") +
+                                                FormatIpv4(localIpNet) + ":" + std::to_string(clientPort) +
+                                                " -> " + FormatIpv4(remoteIpNet) + ":" + std::to_string(origDstPort));
+                                    }
+                                    ipHdr->SrcAddr = remoteIpNet;
+                                    ipHdr->DstAddr = localIpNet;
+                                    tcpHdr->DstPort = listenPortNet;
+                                    if (ipHdr->TTL < 64) ipHdr->TTL = 64;
+                                    addr.Outbound = 0;
+                                    redirected = true;
                                 }
-                                ipHdr->SrcAddr = remoteIpNet;
-                                ipHdr->DstAddr = localIpNet;
-                                tcpHdr->DstPort = listenPortNet;
-                                if (ipHdr->TTL < 64) ipHdr->TTL = 64;
-                                addr.Outbound = 0;
-                                redirected = true;
                             }
                         }
                     }
@@ -700,20 +714,24 @@ private:
                             uint32_t pid = 0;
                             std::string procName;
                             if (tracker_.LookupProcessV6(IPPROTO_TCP, localIp, clientPort, pid, procName) &&
-                                tracker_.ShouldIntercept(pid, procName)) {
-                                natV6_.Upsert({remoteIp, clientPort},
-                                              {localIp, origDstPort, pid, procName, nowMs});
-                                if (verbose_.load()) {
-                                    EmitLog("[NAT6+] " + procName + " (pid=" + std::to_string(pid) + ") [" +
-                                            FormatIpv6(localIp) + "]:" + std::to_string(clientPort) +
-                                            " -> [" + FormatIpv6(remoteIp) + "]:" + std::to_string(origDstPort));
+                                pid != 0 && pid != selfPid_ && !tracker_.IsExcluded(pid, procName)) {
+                                const bool procHit = tracker_.ShouldIntercept(pid, procName);
+                                if (procHit || hasDomainRules_.load()) {
+                                    natV6_.Upsert({remoteIp, clientPort},
+                                                  {localIp, origDstPort, pid, procName, procHit, nowMs});
+                                    if (verbose_.load()) {
+                                        EmitLog("[NAT6+] " + procName + " (pid=" + std::to_string(pid) + ") " +
+                                                (procHit ? "[PROC] " : "[DOM-CHECK] ") + "[" +
+                                                FormatIpv6(localIp) + "]:" + std::to_string(clientPort) +
+                                                " -> [" + FormatIpv6(remoteIp) + "]:" + std::to_string(origDstPort));
+                                    }
+                                    std::memcpy(ipv6Hdr->SrcAddr, remoteIp.data(), 16);
+                                    std::memcpy(ipv6Hdr->DstAddr, localIp.data(), 16);
+                                    tcpHdr->DstPort = listenPortNet;
+                                    if (ipv6Hdr->HopLimit < 64) ipv6Hdr->HopLimit = 64;
+                                    addr.Outbound = 0;
+                                    redirected = true;
                                 }
-                                std::memcpy(ipv6Hdr->SrcAddr, remoteIp.data(), 16);
-                                std::memcpy(ipv6Hdr->DstAddr, localIp.data(), 16);
-                                tcpHdr->DstPort = listenPortNet;
-                                if (ipv6Hdr->HopLimit < 64) ipv6Hdr->HopLimit = 64;
-                                addr.Outbound = 0;
-                                redirected = true;
                             }
                         }
                     }
@@ -783,7 +801,9 @@ private:
         if (tcpHdr->Syn && !tcpHdr->Ack) {
             uint32_t pid = 0;
             std::string procName;
-            if (lookupProc(pid, procName) && pid != 0 && pid != selfPid_) {
+            // 非 verbose 模式下自动跳过自身及 Clash/Mihomo 等代理内核的底层隧道噪音
+            if (lookupProc(pid, procName) && pid != 0 && pid != selfPid_ &&
+                (verbose_.load() || !tracker_.IsExcluded(pid, procName))) {
                 observe_.TrackSyn(key, pid, procName, nowMs);
             }
             return;
@@ -828,6 +848,7 @@ private:
     NatTableV6 natV6_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> hasDomainRules_{false};
     std::atomic<bool> includePrivate_{false};
     std::atomic<bool> logAllConnections_{true};
     std::atomic<bool> verbose_{false};

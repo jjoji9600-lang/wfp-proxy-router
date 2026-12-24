@@ -6,7 +6,11 @@
 
 ## 核心特性
 
-- **进程 + 域名双维度分流**：仅拦截白名单进程流量，自动嗅探首包 TLS SNI / HTTP `Host`；命中域名规则通过 SOCKS5（`ATYP=0x03 DOMAINNAME`）转发给 Clash（远程 DNS 解析），未命中直连原始 `IP:Port`。
+- **进程 OR 域名（或关系）灵活分流**：
+  - 填写 **代理进程**：该进程的**所有 TCP 流量**无条件走代理（`PROXY:PROC`）；
+  - 填写 **代理域名**：**任意非排除进程**访问这些域名都走代理（`PROXY:DOMAIN`，支持 SNI / HTTP `Host` 嗅探与 Clash 远程 DNS 解析）；
+  - 两者都命中标记为 `PROXY:BOTH`，均未命中直连（`DIRECT`）；
+  - 支持任意一栏留空（仅进程、仅域名、两者或、或全空纯观测模式）。
 - **双栈 IPv4 + IPv6 支持**：采用对称反射 NAT，同时覆盖 IPv4 与 IPv6 TCP 连接（保留 Clash Fake-IP 段 `198.18.0.0/15` 与 `2001:2::/48`）。
 - **可选 QUIC 回落拦截**：可拦截目标进程的 UDP 443 出站包，促使浏览器/客户端回落 TCP 443 以接受 SNI 域名分流。
 - **零冲突安全排除**：强制排除自身 PID 及常见代理内核进程（`clash.exe`, `mihomo.exe`, `verge-mihomo.exe`, `clash-verge.exe`, `flclash.exe` 等）。

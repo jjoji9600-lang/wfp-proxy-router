@@ -175,6 +175,28 @@ void TestProcessRules() {
            "ProcessRuleSet 强制排除 Clash 内核即使误填白名单");
     Expect(!prs.ShouldIntercept(3001, "custom-proxy.exe"), "ProcessRuleSet 自定义排除项");
     Expect(!prs.ShouldIntercept(4000, "notepad.exe"), "ProcessRuleSet 未在白名单不拦截");
+
+    // OR（或关系）路由决策全真值表测试
+    Expect(DecideRoute(false, false, false, false) == RouteDecision::Direct &&
+               !IsProxyDecision(RouteDecision::Direct) &&
+               std::string(RouteDecisionAction(RouteDecision::Direct)) == "DIRECT",
+           "DecideRoute 均未命中 -> DIRECT");
+    Expect(DecideRoute(true, false, false, false) == RouteDecision::ProxyByProcess &&
+               IsProxyDecision(RouteDecision::ProxyByProcess) &&
+               std::string(RouteDecisionAction(RouteDecision::ProxyByProcess)) == "PROXY:PROC",
+           "DecideRoute 仅命中进程(无域名) -> PROXY:PROC");
+    Expect(DecideRoute(true, true, false, false) == RouteDecision::ProxyByProcess,
+           "DecideRoute 仅命中进程(域名未命中) -> PROXY:PROC");
+    Expect(DecideRoute(false, true, true, false) == RouteDecision::ProxyByDomain &&
+               IsProxyDecision(RouteDecision::ProxyByDomain) &&
+               std::string(RouteDecisionAction(RouteDecision::ProxyByDomain)) == "PROXY:DOMAIN",
+           "DecideRoute 仅命中域名 -> PROXY:DOMAIN");
+    Expect(DecideRoute(true, true, true, false) == RouteDecision::ProxyByBoth &&
+               IsProxyDecision(RouteDecision::ProxyByBoth) &&
+               std::string(RouteDecisionAction(RouteDecision::ProxyByBoth)) == "PROXY:BOTH",
+           "DecideRoute 进程与域名双命中 -> PROXY:BOTH");
+    Expect(DecideRoute(false, false, false, true) == RouteDecision::ProxyByDomain,
+           "DecideRoute 域名通配 * -> PROXY:DOMAIN");
 }
 
 void TestNatTable() {
@@ -204,19 +226,19 @@ void TestNatTable() {
     Expect(!IsPrivateOrSpecialIpv6(v6Fake), "IsPrivateOrSpecialIpv6 保留 Clash Fake-IPv6 2001:2::5b");
 
     NatTableV4 t4;
-    t4.Upsert({ipPub, 50001}, {ipFake, 443, 1234, "curl.exe", 100});
+    t4.Upsert({ipPub, 50001}, {ipFake, 443, 1234, "curl.exe", false, 100});
     NatEntryV4 e4{};
     Expect(t4.Find({ipPub, 50001}, e4) && e4.origDstPortHost == 443 && e4.processName == "curl.exe",
            "NatTableV4 Upsert & Find");
     Expect(t4.Touch({ipPub, 50001}, 500), "NatTableV4 Touch 存在项");
     Expect(!t4.Touch({ipPub, 50002}, 500), "NatTableV4 Touch 不存在项");
-    t4.Upsert({ipFake, 50003}, {ipFake, 80, 1235, "a.exe", 50});
+    t4.Upsert({ipFake, 50003}, {ipFake, 80, 1235, "a.exe", false, 50});
     Expect(t4.CleanupExpired(550, 300) == 1 && t4.Size() == 1, "NatTableV4 CleanupExpired");
     Expect(t4.Erase({ipPub, 50001}) && t4.Size() == 0, "NatTableV4 Erase");
 
     NatTableV6 t6;
     const Ipv6Bytes v6Local = ParseV6Net("240e::1");
-    t6.Upsert({v6Fake, 60001}, {v6Local, 443, 2222, "curl.exe", 200});
+    t6.Upsert({v6Fake, 60001}, {v6Local, 443, 2222, "curl.exe", false, 200});
     NatEntryV6 e6{};
     Expect(t6.Find({v6Fake, 60001}, e6) && e6.pid == 2222 && e6.localIp == v6Local,
            "NatTableV6 Upsert & Find");
@@ -226,7 +248,7 @@ void TestNatTable() {
         threads.emplace_back([&t6, &v6Fake, &v6Local, i]() {
             for (uint16_t j = 0; j < 200; ++j) {
                 uint16_t port = static_cast<uint16_t>(10000 + i * 200 + j);
-                t6.Upsert({v6Fake, port}, {v6Local, 443, 1, "t.exe", 1000});
+                t6.Upsert({v6Fake, port}, {v6Local, 443, 1, "t.exe", false, 1000});
                 t6.Touch({v6Fake, port}, 1001);
             }
         });
@@ -256,10 +278,17 @@ void TestConfig() {
     Expect(!ValidateConfig(bad, err), "config::ValidateConfig 端口冲突拒绝");
     bad = cfg;
     bad.processesText = " # 仅注释 \n ";
-    Expect(!ValidateConfig(bad, err), "config::ValidateConfig 空进程白名单拒绝");
+    Expect(ValidateConfig(bad, err), "config::ValidateConfig 仅域名模式合法");
     bad = cfg;
     bad.domainsText = "";
-    Expect(!ValidateConfig(bad, err), "config::ValidateConfig 空域名规则拒绝");
+    Expect(ValidateConfig(bad, err), "config::ValidateConfig 仅进程模式合法");
+    bad = cfg;
+    bad.processesText = "";
+    bad.domainsText = "";
+    bad.logAllConnections = true;
+    Expect(ValidateConfig(bad, err), "config::ValidateConfig 全空+全量观测合法");
+    bad.logAllConnections = false;
+    Expect(!ValidateConfig(bad, err), "config::ValidateConfig 全空且关闭观测拒绝");
 
     const std::string raw = "a\"b\\c\nd\te";
     std::string unesc;
@@ -399,6 +428,11 @@ void TestProxyEngineHelpers() {
         BOOL ok = WinDivertHelperCompileFilter(f.c_str(), WINDIVERT_LAYER_NETWORK,
                                                nullptr, 0, &errStr, &errPos);
         Expect(ok == TRUE, std::string("ProxyEngine::BuildWinDivertFilter 语法合法 [") + c.label + "]");
+
+        const std::string sf = ProcessTracker::BuildSocketLayerFilter(c.v6, c.quic);
+        BOOL sok = WinDivertHelperCompileFilter(sf.c_str(), WINDIVERT_LAYER_SOCKET,
+                                                nullptr, 0, &errStr, &errPos);
+        Expect(sok == TRUE, std::string("ProcessTracker::BuildSocketLayerFilter 语法合法 [") + c.label + "]");
     }
 
     ProxyEngine engine;
@@ -412,6 +446,11 @@ void TestProxyEngineHelpers() {
     // 确认运行进程枚举可用且包含当前测试进程或 explorer/svchost 至少一项
     auto procs = ProcessTracker::ListRunningProcessNames();
     Expect(!procs.empty(), "ProcessTracker::ListRunningProcessNames 非空");
+
+    ProcessTracker tracker;
+    Expect(tracker.IsExcluded(0, "verge-mihomo.exe"), "ProcessTracker::IsExcluded 排除 Clash 内核");
+    Expect(tracker.IsExcluded(GetCurrentProcessId(), "anything.exe"), "ProcessTracker::IsExcluded 排除自身 PID");
+    Expect(!tracker.IsExcluded(999999, "curl.exe"), "ProcessTracker::IsExcluded 不误排普通进程");
 }
 
 void TestRequestRecorder() {
@@ -537,6 +576,17 @@ void TestRequestRecorder() {
     obs.TrackSyn("k4", 400, "a.exe", 100);
     obs.Clear();
     Expect(obs.Size() == 0, "ObserveTable::Clear");
+
+    // ComputeLogTrimPos 日志整行对齐裁剪纯函数测试
+    Expect(ComputeLogTrimPos(L"line1\r\nline2\r\n", 100, 50) == 0,
+           "request_recorder::ComputeLogTrimPos 未超限返回 0");
+    const std::wstring multiLine = L"aaaa\r\nbbbb\r\ncccc\r\ndddd\r\n";
+    const size_t cutAligned = ComputeLogTrimPos(multiLine, 15, 12);
+    Expect(cutAligned == 12 && multiLine.substr(cutAligned) == L"cccc\r\ndddd\r\n",
+           "request_recorder::ComputeLogTrimPos 超限按整行边界对齐裁剪");
+    const std::wstring noNewLine(40, L'x');
+    Expect(ComputeLogTrimPos(noNewLine, 20, 10) == 30,
+           "request_recorder::ComputeLogTrimPos 无换行符兜底裁剪");
 }
 
 }  // namespace
