@@ -39,6 +39,8 @@ constexpr UINT WM_APP_PROXY_TEST = WM_APP + 2;
 constexpr UINT_PTR TIMER_STATS = 1;
 
 // 控件 ID
+constexpr int IDI_APP_ICON = 101;
+
 enum ControlId : int {
     ID_EDIT_PROXY = 1001,
     ID_BTN_TEST_PROXY = 1002,
@@ -769,7 +771,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"WfpProxyMainWindow";
-    wc.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!wc.hIcon) {
+        wc.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+    }
     RegisterClassExW(&wc);
 
     std::wstring title = L"WFP 透明引流工具 (WinDivert + 进程/域名分流)";

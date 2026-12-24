@@ -71,12 +71,16 @@ cl /nologo /std:c++17 /O2 /W3 /EHsc /utf-8 /DNOMINMAX ^
    /link /LIBPATH:"$WinDivertDir\x64" WinDivert.lib ws2_32.lib iphlpapi.lib advapi32.lib
 if errorlevel 1 exit /b 1
 
+rc /nologo /I"$SrcDir" /fo "$BuildDir\app.res" "$SrcDir\app.rc"
+if errorlevel 1 exit /b 1
+
 cl /nologo /std:c++17 /O2 /W3 /EHsc /utf-8 /DNOMINMAX /DUNICODE /D_UNICODE ^
    /I"$WinDivertDir\include" /I"$SrcDir" ^
    "$SrcDir\ui_main.cpp" ^
    /Fo"$BuildDir\ui_main.obj" ^
    /Fe"$BuildDir\WfpProxyUI.exe" ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$SrcDir\app.manifest" ^
+   "$BuildDir\app.res" ^
    /LIBPATH:"$WinDivertDir\x64" WinDivert.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib comctl32.lib shell32.lib
 if errorlevel 1 exit /b 1
 
