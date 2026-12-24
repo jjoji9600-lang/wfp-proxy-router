@@ -58,6 +58,8 @@ enum ControlId : int {
     ID_BTN_COPY_LOG = 1014,
     ID_EDIT_LOG = 1015,
     ID_STATUS_BAR = 1016,
+    ID_CHK_LOG_ALL = 1017,
+    ID_BTN_OPEN_CSV = 1018,
     // 进程选择弹窗控件
     ID_PICK_FILTER = 2001,
     ID_PICK_LIST = 2002,
@@ -78,16 +80,17 @@ HFONT g_uiFont = nullptr;
 HFONT g_monoFont = nullptr;
 ProxyEngine g_engine;
 std::string g_configPath;
+std::string g_recordCsvPath;
 bool g_isAdmin = false;
 
 // 主窗口控件句柄
 HWND g_lblProxy = nullptr, g_editProxy = nullptr, g_btnTestProxy = nullptr;
 HWND g_lblListen = nullptr, g_editListen = nullptr;
 HWND g_grpTop = nullptr, g_grpProc = nullptr, g_grpDom = nullptr, g_grpLog = nullptr;
-HWND g_chkIpv6 = nullptr, g_chkQuic = nullptr, g_chkPriv = nullptr, g_chkVerbose = nullptr;
+HWND g_chkIpv6 = nullptr, g_chkQuic = nullptr, g_chkPriv = nullptr, g_chkLogAll = nullptr, g_chkVerbose = nullptr;
 HWND g_editProc = nullptr, g_btnPickProc = nullptr;
 HWND g_editDom = nullptr;
-HWND g_btnStartStop = nullptr, g_btnApply = nullptr, g_btnClearLog = nullptr, g_btnCopyLog = nullptr;
+HWND g_btnStartStop = nullptr, g_btnApply = nullptr, g_btnOpenCsv = nullptr, g_btnClearLog = nullptr, g_btnCopyLog = nullptr;
 HWND g_editLog = nullptr, g_statusBar = nullptr;
 
 // UTF-8 <-> UTF-16 转换辅助函数
@@ -146,14 +149,18 @@ std::string NormalizeToCrlf(const std::string& s) {
     return out;
 }
 
-// 取得当前可执行文件同目录下的 config.json 路径
-std::string GetDefaultConfigPath() {
+// 取得当前可执行文件同目录下的指定文件路径
+std::string GetExeSiblingPath(const wchar_t* fileName) {
     wchar_t exePath[MAX_PATH * 2] = {0};
     DWORD n = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0])));
     std::wstring path(exePath, n);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring dir = (slash != std::wstring::npos) ? path.substr(0, slash) : L".";
-    return WideToUtf8(dir + L"\\config.json");
+    return WideToUtf8(dir + L"\\" + fileName);
+}
+
+std::string GetDefaultConfigPath() {
+    return GetExeSiblingPath(L"config.json");
 }
 
 // 当前时间前缀 [HH:MM:SS]
@@ -212,6 +219,7 @@ bool ReadConfigFromUi(AppConfig& cfg, std::string& errMsg) {
     cfg.enableIpv6 = (SendMessageW(g_chkIpv6, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.blockQuic = (SendMessageW(g_chkQuic, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.includePrivate = (SendMessageW(g_chkPriv, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.logAllConnections = (SendMessageW(g_chkLogAll, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.verbose = (SendMessageW(g_chkVerbose, BM_GETCHECK, 0, 0) == BST_CHECKED);
     return ValidateConfig(cfg, errMsg);
 }
@@ -226,6 +234,7 @@ void ApplyConfigToUi(const AppConfig& cfg) {
     SendMessageW(g_chkIpv6, BM_SETCHECK, cfg.enableIpv6 ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkQuic, BM_SETCHECK, cfg.blockQuic ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkPriv, BM_SETCHECK, cfg.includePrivate ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkLogAll, BM_SETCHECK, cfg.logAllConnections ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkVerbose, BM_SETCHECK, cfg.verbose ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
@@ -248,6 +257,7 @@ void UpdateStatusBar() {
         << "  |  代理: " << st.proxyCount
         << "  |  直连: " << st.directCount
         << "  |  QUIC拦截: " << st.quicDropCount
+        << "  |  已记录: " << st.recordedCount
         << "  |  活跃连接: " << st.activeConnections;
     SetWindowTextW(g_statusBar, Utf8ToWide(oss.str()).c_str());
 }
@@ -441,10 +451,11 @@ void LayoutMainControls(int cw, int ch) {
     MoveWindow(g_lblListen, pad + 428, pad + 26, 100, 22, TRUE);
     MoveWindow(g_editListen, pad + 528, pad + 23, 78, 26, TRUE);
 
-    MoveWindow(g_chkIpv6, pad + 14, pad + 58, 96, 22, TRUE);
-    MoveWindow(g_chkQuic, pad + 118, pad + 58, 226, 22, TRUE);
-    MoveWindow(g_chkPriv, pad + 354, pad + 58, 118, 22, TRUE);
-    MoveWindow(g_chkVerbose, pad + 480, pad + 58, 118, 22, TRUE);
+    MoveWindow(g_chkIpv6, pad + 14, pad + 58, 92, 22, TRUE);
+    MoveWindow(g_chkQuic, pad + 112, pad + 58, 222, 22, TRUE);
+    MoveWindow(g_chkPriv, pad + 342, pad + 58, 112, 22, TRUE);
+    MoveWindow(g_chkLogAll, pad + 462, pad + 58, 138, 22, TRUE);
+    MoveWindow(g_chkVerbose, pad + 608, pad + 58, 112, 22, TRUE);
 
     // 中部规则区（左右双栏）与底部日志区按比例分配
     const int btnRowH = 34;
@@ -467,6 +478,7 @@ void LayoutMainControls(int cw, int ch) {
     const int btnY = midY + midH + 10;
     MoveWindow(g_btnStartStop, pad, btnY, 118, btnRowH, TRUE);
     MoveWindow(g_btnApply, pad + 128, btnY, 128, btnRowH, TRUE);
+    MoveWindow(g_btnOpenCsv, pad + 266, btnY, 122, btnRowH, TRUE);
     MoveWindow(g_btnClearLog, pad + innerW - 196, btnY, 92, btnRowH, TRUE);
     MoveWindow(g_btnCopyLog, pad + innerW - 94, btnY, 94, btnRowH, TRUE);
 
@@ -502,6 +514,8 @@ void CreateMainControls(HWND hWnd) {
                                 0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_BLOCK_QUIC), g_hInst, nullptr);
     g_chkPriv = CreateWindowExW(0, L"BUTTON", L"包含私网地址", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                 0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_INCLUDE_PRIV), g_hInst, nullptr);
+    g_chkLogAll = CreateWindowExW(0, L"BUTTON", L"记录所有进程请求", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                  0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_LOG_ALL), g_hInst, nullptr);
     g_chkVerbose = CreateWindowExW(0, L"BUTTON", L"详细调试日志", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                    0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_CHK_VERBOSE), g_hInst, nullptr);
 
@@ -525,6 +539,8 @@ void CreateMainControls(HWND hWnd) {
                                      0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_BTN_START_STOP), g_hInst, nullptr);
     g_btnApply = CreateWindowExW(0, L"BUTTON", L"保存并热生效", WS_CHILD | WS_VISIBLE,
                                  0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_BTN_APPLY_SAVE), g_hInst, nullptr);
+    g_btnOpenCsv = CreateWindowExW(0, L"BUTTON", L"打开记录 CSV", WS_CHILD | WS_VISIBLE,
+                                   0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_BTN_OPEN_CSV), g_hInst, nullptr);
     g_btnClearLog = CreateWindowExW(0, L"BUTTON", L"清空日志", WS_CHILD | WS_VISIBLE,
                                     0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_BTN_CLEAR_LOG), g_hInst, nullptr);
     g_btnCopyLog = CreateWindowExW(0, L"BUTTON", L"复制日志", WS_CHILD | WS_VISIBLE,
@@ -540,9 +556,9 @@ void CreateMainControls(HWND hWnd) {
                                   0, 0, 0, 0, hWnd, reinterpret_cast<HMENU>(ID_STATUS_BAR), g_hInst, nullptr);
 
     for (HWND h : {g_grpTop, g_lblProxy, g_editProxy, g_btnTestProxy, g_lblListen, g_editListen,
-                   g_chkIpv6, g_chkQuic, g_chkPriv, g_chkVerbose,
+                   g_chkIpv6, g_chkQuic, g_chkPriv, g_chkLogAll, g_chkVerbose,
                    g_grpProc, g_btnPickProc, g_grpDom,
-                   g_btnStartStop, g_btnApply, g_btnClearLog, g_btnCopyLog, g_grpLog, g_statusBar}) {
+                   g_btnStartStop, g_btnApply, g_btnOpenCsv, g_btnClearLog, g_btnCopyLog, g_grpLog, g_statusBar}) {
         setUi(h);
     }
     SendMessageW(g_editProc, WM_SETFONT, reinterpret_cast<WPARAM>(g_monoFont), TRUE);
@@ -593,6 +609,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             GetClientRect(hWnd, &rc);
             LayoutMainControls(rc.right - rc.left, rc.bottom - rc.top);
 
+            g_engine.SetRecordFilePath(g_recordCsvPath);
             g_engine.SetLogCallback([](const std::string& line) {
                 PostLog(line);
             });
@@ -674,11 +691,23 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         break;
                     }
                     if (g_engine.IsRunning()) {
-                        g_engine.UpdateRules(cfg.processesText, cfg.domainsText, cfg.includePrivate, cfg.verbose);
-                        PostLog("[UI] 已保存配置并热更新规则（进程白名单 / 域名 / 私网 / 调试日志立即生效）。");
+                        g_engine.UpdateRules(cfg.processesText, cfg.domainsText, cfg.includePrivate,
+                                             cfg.logAllConnections, cfg.verbose);
+                        PostLog("[UI] 已保存配置并热更新规则（进程白名单 / 域名 / 私网 / 全量记录 / 调试日志立即生效）。");
                     } else {
                         PostLog("[UI] 配置已保存到 " + g_configPath);
                     }
+                    break;
+                }
+                case ID_BTN_OPEN_CSV: {
+                    std::wstring csvW = Utf8ToWide(g_recordCsvPath);
+                    if (GetFileAttributesW(csvW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        MessageBoxW(hWnd,
+                                    Utf8ToWide("尚未生成记录文件：\n" + g_recordCsvPath + "\n\n启动引流后会自动写入所有请求记录。").c_str(),
+                                    L"提示", MB_OK | MB_ICONINFORMATION);
+                        break;
+                    }
+                    ShellExecuteW(hWnd, L"open", csvW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     break;
                 }
                 case ID_BTN_START_STOP: {
@@ -745,6 +774,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     g_hInst = hInstance;
     g_isAdmin = IsRunningAsAdmin();
     g_configPath = GetDefaultConfigPath();
+    g_recordCsvPath = GetExeSiblingPath(L"requests.csv");
 
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);

@@ -13,6 +13,7 @@
 #include "config.h"
 #include "nat_table.h"
 #include "process_tracker.h"
+#include "request_recorder.h"
 #include "sni_parser.h"
 #include "socks5_client.h"
 
@@ -34,6 +35,7 @@ struct EngineStats {
     uint64_t proxyCount = 0;
     uint64_t directCount = 0;
     uint64_t quicDropCount = 0;
+    uint64_t recordedCount = 0;
     int64_t activeConnections = 0;
     size_t natV4Count = 0;
     size_t natV6Count = 0;
@@ -74,7 +76,7 @@ class ProxyEngine {
 public:
     using LogCallback = std::function<void(const std::string&)>;
 
-    ProxyEngine() = default;
+    ProxyEngine() : selfPid_(GetCurrentProcessId()) {}
     ~ProxyEngine() { Stop(); }
 
     void SetLogCallback(LogCallback cb) {
@@ -83,10 +85,21 @@ public:
         tracker_.SetLogCallback(std::move(cb));
     }
 
+    // 设置请求记录 CSV 输出路径（Start 时打开；留空则仅输出实时日志不写文件）
+    void SetRecordFilePath(const std::string& path) {
+        std::unique_lock<std::shared_mutex> lock(cfgMutex_);
+        recordFilePath_ = path;
+    }
+
+    std::string RecordFilePath() const {
+        return recorder_.FilePath();
+    }
+
     // 热更新规则（无需重启 WinDivert 句柄，运行中立即生效）
     void UpdateRules(const std::string& processesText,
                      const std::string& domainsText,
                      bool includePrivate,
+                     bool logAllConnections,
                      bool verbose) {
         tracker_.UpdateTargetProcesses(processesText);
         tracker_.SetVerbose(verbose);
@@ -95,11 +108,21 @@ public:
             cfg_.processesText = processesText;
             cfg_.domainsText = domainsText;
             cfg_.includePrivate = includePrivate;
+            cfg_.logAllConnections = logAllConnections;
             cfg_.verbose = verbose;
             matcher_.LoadFromText(domainsText);
         }
         includePrivate_.store(includePrivate);
+        logAllConnections_.store(logAllConnections);
         verbose_.store(verbose);
+    }
+
+    // 兼容旧 4 参数签名
+    void UpdateRules(const std::string& processesText,
+                     const std::string& domainsText,
+                     bool includePrivate,
+                     bool verbose) {
+        UpdateRules(processesText, domainsText, includePrivate, logAllConnections_.load(), verbose);
     }
 
     bool IsRunning() const { return running_.load(); }
@@ -109,6 +132,7 @@ public:
         s.proxyCount = proxyCount_.load();
         s.directCount = directCount_.load();
         s.quicDropCount = quicDropCount_.load();
+        s.recordedCount = recorder_.Count();
         s.activeConnections = activeConns_.load();
         s.natV4Count = natV4_.Size();
         s.natV6Count = natV6_.Size();
@@ -130,19 +154,32 @@ public:
             return false;
         }
 
-        // 重置统计与 NAT 表
+        // 重置统计与 NAT/观测表
         proxyCount_.store(0);
         directCount_.store(0);
         quicDropCount_.store(0);
         activeConns_.store(0);
+        recorder_.ResetCount();
         natV4_.Clear();
         natV6_.Clear();
+        observe_.Clear();
 
-        UpdateRules(cfg.processesText, cfg.domainsText, cfg.includePrivate, cfg.verbose);
+        UpdateRules(cfg.processesText, cfg.domainsText, cfg.includePrivate, cfg.logAllConnections, cfg.verbose);
+        std::string recPath;
         {
             std::unique_lock<std::shared_mutex> lock(cfgMutex_);
             cfg_ = cfg;
             matcher_.LoadFromText(cfg.domainsText);
+            recPath = recordFilePath_;
+        }
+
+        if (!recPath.empty()) {
+            std::string recErr;
+            if (!recorder_.Open(recPath, recErr)) {
+                EmitLog("[WARN] " + recErr + "（将仅在实时日志窗口展示请求记录）");
+            } else {
+                EmitLog("[INFO] 请求记录 CSV: " + recPath);
+            }
         }
 
         // 1. 启动 IPv4 本地监听套接字
@@ -194,7 +231,8 @@ public:
                << " | 上游 SOCKS5: " << cfg.proxyHost << ":" << cfg.proxyPort
                << " | 本地监听: :" << cfg.listenPort
                << " | IPv6=" << (effectiveIpv6 ? "开" : "关")
-               << " | QUIC拦截=" << (cfg.blockQuic ? "开" : "关");
+               << " | QUIC拦截=" << (cfg.blockQuic ? "开" : "关")
+               << " | 全量记录=" << (cfg.logAllConnections ? "开" : "关");
         EmitLog(banner.str());
         return true;
     }
@@ -203,6 +241,7 @@ public:
     void Stop() {
         if (!running_.exchange(false)) {
             CloseListenSockets();
+            recorder_.Close();
             return;
         }
 
@@ -219,6 +258,7 @@ public:
         if (acceptV4Thread_.joinable()) acceptV4Thread_.join();
         if (acceptV6Thread_.joinable()) acceptV6Thread_.join();
         tracker_.Stop();
+        recorder_.Close();
 
         EmitLog("[INFO] 引流引擎已安全停止。");
     }
@@ -236,6 +276,43 @@ private:
         if (logCb_) {
             logCb_(msg);
         }
+    }
+
+    // 统一记录单条请求到 CSV 文件和实时日志回调
+    void RecordAndLog(const std::string& action,
+                      const std::string& processName,
+                      uint32_t pid,
+                      const std::string& domain,
+                      const std::string& targetIp,
+                      uint16_t targetPort,
+                      const std::string& protocol,
+                      const std::string& suffix = "") {
+        RequestRecord rec;
+        rec.timestamp = FormatCurrentTimestamp();
+        rec.action = action;
+        rec.processName = processName;
+        rec.pid = pid;
+        rec.domain = domain;
+        rec.targetIp = targetIp;
+        rec.targetPort = targetPort;
+        rec.protocol = protocol;
+        recorder_.Record(rec);
+        EmitLog(FormatRequestLogLine(rec) + suffix);
+    }
+
+    static std::string MakeObserveKeyV4(uint32_t remoteIpNet, uint16_t clientPort, uint16_t dstPort) {
+        return "4:" + std::to_string(remoteIpNet) + ":" + std::to_string(clientPort) + ":" + std::to_string(dstPort);
+    }
+
+    static std::string MakeObserveKeyV6(const Ipv6Bytes& remoteIp, uint16_t clientPort, uint16_t dstPort) {
+        std::string key = "6:";
+        key.reserve(48);
+        key.append(reinterpret_cast<const char*>(remoteIp.data()), 16);
+        key.push_back(':');
+        key += std::to_string(clientPort);
+        key.push_back(':');
+        key += std::to_string(dstPort);
+        return key;
     }
 
     void CloseListenSockets() {
@@ -379,24 +456,21 @@ private:
                               : ConnectDirectIpv4(remoteIpV4Net, origDstPort, errMsg);
         }
 
-        std::ostringstream log;
-        log << (hitProxy ? "[PROXY]  " : "[DIRECT] ")
-            << procName << " (pid=" << pid << ") "
-            << (isIpv6 ? "[" + remoteIpStr + "]" : remoteIpStr) << ":" << origDstPort;
-        if (hasDomain) {
-            log << " [" << proto << " " << host << "]";
-        } else {
-            log << " [NO-SNI]";
-        }
+        std::string suffix;
         if (upstream == INVALID_SOCKET) {
-            log << " -> 失败: " << errMsg;
-            EmitLog(log.str());
+            suffix = " -> 失败: " + errMsg;
+        } else if (hitProxy) {
+            suffix = " -> SOCKS5 " + proxyHost + ":" + std::to_string(proxyPort);
+        }
+        RecordAndLog(hitProxy ? "PROXY" : "DIRECT",
+                     procName, pid,
+                     hasDomain ? host : "",
+                     remoteIpStr, origDstPort,
+                     hasDomain ? proto : "TCP",
+                     suffix);
+        if (upstream == INVALID_SOCKET) {
             return;
         }
-        if (hitProxy) {
-            log << " -> SOCKS5 " << proxyHost << ":" << proxyPort;
-        }
-        EmitLog(log.str());
 
         SocketGuard upstreamGuard{upstream};
         if (firstLen > 0 && !SendAll(upstream, firstBuf.data(), static_cast<size_t>(firstLen))) {
@@ -488,20 +562,24 @@ private:
             PWINDIVERT_IPV6HDR ipv6Hdr = nullptr;
             PWINDIVERT_TCPHDR tcpHdr = nullptr;
             PWINDIVERT_UDPHDR udpHdr = nullptr;
+            PVOID payloadPtr = nullptr;
+            UINT payloadLen = 0;
             WinDivertHelperParsePacket(packet.data(), packetLen,
                                        &ipHdr, &ipv6Hdr, nullptr, nullptr, nullptr,
-                                       &tcpHdr, &udpHdr, nullptr, nullptr, nullptr, nullptr);
+                                       &tcpHdr, &udpHdr, &payloadPtr, &payloadLen, nullptr, nullptr);
 
             // 分支 A：UDP 443 (QUIC) 拦截，仅丢弃命中目标进程的包，促使回落 TCP 443 SNI 分流
             if (udpHdr != nullptr && ntohs(udpHdr->DstPort) == 443) {
                 uint32_t pid = 0;
                 std::string procName;
+                std::string dstIpStr;
                 bool matchedProc = false;
                 if (ipHdr != nullptr) {
                     if (includePrivate_.load() || !IsPrivateOrSpecialIpv4(ipHdr->DstAddr)) {
                         if (tracker_.LookupProcessV4(IPPROTO_UDP, ipHdr->SrcAddr, ntohs(udpHdr->SrcPort), pid, procName) &&
                             tracker_.ShouldIntercept(pid, procName)) {
                             matchedProc = true;
+                            dstIpStr = FormatIpv4(ipHdr->DstAddr);
                         }
                     }
                 } else if (enableIpv6 && ipv6Hdr != nullptr) {
@@ -512,14 +590,13 @@ private:
                         if (tracker_.LookupProcessV6(IPPROTO_UDP, srcIp, ntohs(udpHdr->SrcPort), pid, procName) &&
                             tracker_.ShouldIntercept(pid, procName)) {
                             matchedProc = true;
+                            dstIpStr = FormatIpv6(dstIp);
                         }
                     }
                 }
                 if (matchedProc) {
                     ++quicDropCount_;
-                    if (verbose_.load()) {
-                        EmitLog("[QUIC-DROP] " + procName + " (pid=" + std::to_string(pid) + ") UDP:443");
-                    }
+                    RecordAndLog("QUIC-DROP", procName, pid, "", dstIpStr, 443, "UDP");
                     // 直接不调用 WinDivertSend，即丢弃该包
                     continue;
                 }
@@ -533,11 +610,13 @@ private:
             }
 
             bool redirected = false;
+            bool isLocalReflectReply = false;
             const uint64_t nowMs = NowMs();
 
             // 分支 B：IPv4 TCP 对称反射 NAT
             if (ipHdr != nullptr) {
                 if (tcpHdr->SrcPort == listenPortNet) {
+                    isLocalReflectReply = true;
                     const uint32_t remoteIpNet = ipHdr->DstAddr;
                     const uint16_t clientPort = ntohs(tcpHdr->DstPort);
                     NatEntryV4 entry{};
@@ -589,6 +668,7 @@ private:
             // 分支 C：IPv6 TCP 对称反射 NAT
             else if (enableIpv6 && ipv6Hdr != nullptr) {
                 if (tcpHdr->SrcPort == listenPortNet) {
+                    isLocalReflectReply = true;
                     Ipv6Bytes remoteIp{};
                     std::memcpy(remoteIp.data(), ipv6Hdr->DstAddr, 16);
                     const uint16_t clientPort = ntohs(tcpHdr->DstPort);
@@ -643,15 +723,97 @@ private:
             if (redirected) {
                 WinDivertHelperCalcChecksums(packet.data(), packetLen, &addr, 0);
             }
+            // 先立即发回数据包（非白名单流量零延迟、零阻断），再按需做被动观测记录
             WinDivertSend(networkHandle_, packet.data(), packetLen, nullptr, &addr);
+
+            // 分支 D：全量被动观测非白名单连接（记录 BYPASS：域名 + 端口 + 进程 + 目标IP）
+            if (!redirected && !isLocalReflectReply && logAllConnections_.load()) {
+                ObserveBypassTcp(ipHdr, enableIpv6 ? ipv6Hdr : nullptr, tcpHdr,
+                                 reinterpret_cast<const uint8_t*>(payloadPtr),
+                                 static_cast<size_t>(payloadLen), nowMs);
+            }
 
             if ((++cleanupTick % 8192) == 0) {
                 natV4_.CleanupExpired(nowMs, 300000);
                 natV6_.CleanupExpired(nowMs, 300000);
+                observe_.CleanupExpired(nowMs, 120000);
             }
         }
     }
 
+    // 对已放行的非白名单 TCP 包做轻量被动观测（每个连接仅记录一次）
+    void ObserveBypassTcp(PWINDIVERT_IPHDR ipHdr,
+                          PWINDIVERT_IPV6HDR ipv6Hdr,
+                          PWINDIVERT_TCPHDR tcpHdr,
+                          const uint8_t* payload,
+                          size_t payloadLen,
+                          uint64_t nowMs) {
+        const uint16_t clientPort = ntohs(tcpHdr->SrcPort);
+        const uint16_t dstPort = ntohs(tcpHdr->DstPort);
+
+        std::string key;
+        std::string dstIpStr;
+        auto lookupProc = [&](uint32_t& outPid, std::string& outProc) -> bool {
+            if (ipHdr != nullptr) {
+                return tracker_.LookupProcessV4(IPPROTO_TCP, ipHdr->SrcAddr, clientPort, outPid, outProc);
+            }
+            Ipv6Bytes localIp{};
+            std::memcpy(localIp.data(), ipv6Hdr->SrcAddr, 16);
+            return tracker_.LookupProcessV6(IPPROTO_TCP, localIp, clientPort, outPid, outProc);
+        };
+
+        if (ipHdr != nullptr) {
+            if (!includePrivate_.load() && IsPrivateOrSpecialIpv4(ipHdr->DstAddr)) return;
+            key = MakeObserveKeyV4(ipHdr->DstAddr, clientPort, dstPort);
+            if (payloadLen > 0 || tcpHdr->Fin || tcpHdr->Rst) {
+                dstIpStr = FormatIpv4(ipHdr->DstAddr);
+            }
+        } else if (ipv6Hdr != nullptr) {
+            Ipv6Bytes remoteIp{};
+            std::memcpy(remoteIp.data(), ipv6Hdr->DstAddr, 16);
+            if (!includePrivate_.load() && IsPrivateOrSpecialIpv6(remoteIp)) return;
+            key = MakeObserveKeyV6(remoteIp, clientPort, dstPort);
+            if (payloadLen > 0 || tcpHdr->Fin || tcpHdr->Rst) {
+                dstIpStr = FormatIpv6(remoteIp);
+            }
+        } else {
+            return;
+        }
+
+        if (tcpHdr->Syn && !tcpHdr->Ack) {
+            uint32_t pid = 0;
+            std::string procName;
+            if (lookupProc(pid, procName) && pid != 0 && pid != selfPid_) {
+                observe_.TrackSyn(key, pid, procName, nowMs);
+            }
+            return;
+        }
+
+        if (payloadLen > 0) {
+            uint32_t pid = 0;
+            std::string procName;
+            if (observe_.ConsumeForPayload(key, pid, procName)) {
+                std::string host, proto;
+                const bool hasDom = (payload != nullptr) && SniffDomain(payload, payloadLen, host, proto);
+                RecordAndLog("BYPASS", procName, pid,
+                             hasDom ? host : "",
+                             dstIpStr, dstPort,
+                             hasDom ? proto : "TCP");
+            }
+            return;
+        }
+
+        if (tcpHdr->Fin || tcpHdr->Rst) {
+            uint32_t pid = 0;
+            std::string procName;
+            if (observe_.ConsumeOnClose(key, pid, procName)) {
+                RecordAndLog("BYPASS", procName, pid, "", dstIpStr, dstPort, "TCP");
+            }
+        }
+    }
+
+    uint32_t selfPid_ = 0;
+    std::string recordFilePath_;
     mutable std::shared_mutex cfgMutex_;
     AppConfig cfg_;
     DomainMatcher matcher_;
@@ -660,11 +822,14 @@ private:
     LogCallback logCb_;
 
     ProcessTracker tracker_;
+    RequestRecorder recorder_;
+    ObserveTable observe_;
     NatTableV4 natV4_;
     NatTableV6 natV6_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> includePrivate_{false};
+    std::atomic<bool> logAllConnections_{true};
     std::atomic<bool> verbose_{false};
     std::atomic<uint64_t> proxyCount_{0};
     std::atomic<uint64_t> directCount_{0};

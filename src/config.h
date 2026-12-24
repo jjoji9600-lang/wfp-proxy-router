@@ -21,6 +21,7 @@ struct AppConfig {
     bool enableIpv6 = true;
     bool blockQuic = true;
     bool includePrivate = false;
+    bool logAllConnections = true;
     bool verbose = false;
 };
 
@@ -192,6 +193,7 @@ inline std::string SerializeConfigJson(const AppConfig& cfg) {
         << "  \"enableIpv6\": " << (cfg.enableIpv6 ? "true" : "false") << ",\n"
         << "  \"blockQuic\": " << (cfg.blockQuic ? "true" : "false") << ",\n"
         << "  \"includePrivate\": " << (cfg.includePrivate ? "true" : "false") << ",\n"
+        << "  \"logAllConnections\": " << (cfg.logAllConnections ? "true" : "false") << ",\n"
         << "  \"verbose\": " << (cfg.verbose ? "true" : "false") << "\n"
         << "}\n";
     return oss.str();
@@ -336,6 +338,7 @@ inline bool DeserializeConfigJson(const std::string& json, AppConfig& outCfg, st
         else if (key == "enableIpv6") ok = detail::ParseJsonBoolToken(json, pos, cfg.enableIpv6);
         else if (key == "blockQuic") ok = detail::ParseJsonBoolToken(json, pos, cfg.blockQuic);
         else if (key == "includePrivate") ok = detail::ParseJsonBoolToken(json, pos, cfg.includePrivate);
+        else if (key == "logAllConnections") ok = detail::ParseJsonBoolToken(json, pos, cfg.logAllConnections);
         else if (key == "verbose") ok = detail::ParseJsonBoolToken(json, pos, cfg.verbose);
         else ok = detail::SkipUnknownJsonValue(json, pos);
 

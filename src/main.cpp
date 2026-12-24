@@ -48,13 +48,16 @@ void PrintUsage() {
         "  --listen-port <port> 本地透明监听端口（默认 34010）\n"
         "  --no-ipv6            禁用 IPv6 TCP 重定向（默认开启）\n"
         "  --no-block-quic      不拦截目标进程 UDP 443 / QUIC（默认开启拦截）\n"
+        "  --no-log-all         关闭全量观测（仅记录白名单命中请求）\n"
+        "  --record-file <path> 指定请求记录 CSV 输出路径（UTF-8 带 BOM）\n"
         "  --include-private    包含私网/保留地址（默认跳过）\n"
         "  --verbose            输出详细重定向/丢包日志\n"
         "  --help               显示帮助信息\n";
 }
 
-bool ParseCliArgs(int argc, char* argv[], AppConfig& cfg, bool& showHelp) {
+bool ParseCliArgs(int argc, char* argv[], AppConfig& cfg, std::string& recordFile, bool& showHelp) {
     showHelp = false;
+    recordFile.clear();
     bool loadedConfig = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -89,6 +92,10 @@ bool ParseCliArgs(int argc, char* argv[], AppConfig& cfg, bool& showHelp) {
             cfg.enableIpv6 = false;
         } else if (arg == "--no-block-quic") {
             cfg.blockQuic = false;
+        } else if (arg == "--no-log-all") {
+            cfg.logAllConnections = false;
+        } else if (arg == "--record-file" && i + 1 < argc) {
+            recordFile = argv[++i];
         } else if (arg == "--include-private") {
             cfg.includePrivate = true;
         } else if (arg == "--verbose") {
@@ -121,8 +128,9 @@ int main(int argc, char* argv[]) {
     SetConsoleCP(CP_UTF8);
 
     AppConfig cfg;
+    std::string recordFile;
     bool showHelp = false;
-    if (!ParseCliArgs(argc, argv, cfg, showHelp)) {
+    if (!ParseCliArgs(argc, argv, cfg, recordFile, showHelp)) {
         std::cerr << "使用 --help 查看参数说明。\n";
         return 1;
     }
@@ -140,6 +148,9 @@ int main(int argc, char* argv[]) {
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
     ProxyEngine engine;
+    if (!recordFile.empty()) {
+        engine.SetRecordFilePath(recordFile);
+    }
     engine.SetLogCallback([](const std::string& line) {
         std::lock_guard<std::mutex> lock(g_consoleMutex);
         std::cout << line << std::endl;

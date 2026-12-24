@@ -13,6 +13,7 @@
 #include "nat_table.h"
 #include "process_rules.h"
 #include "proxy_engine.h"
+#include "request_recorder.h"
 #include "sni_parser.h"
 #include "socks5_client.h"
 
@@ -274,6 +275,7 @@ void TestConfig() {
     cfg.enableIpv6 = false;
     cfg.blockQuic = true;
     cfg.includePrivate = true;
+    cfg.logAllConnections = false;
     cfg.verbose = true;
 
     AppConfig roundTrip;
@@ -282,12 +284,13 @@ void TestConfig() {
                roundTrip.processesText == cfg.processesText &&
                roundTrip.domainsText == cfg.domainsText &&
                !roundTrip.enableIpv6 && roundTrip.blockQuic &&
-               roundTrip.includePrivate && roundTrip.verbose,
+               roundTrip.includePrivate && !roundTrip.logAllConnections && roundTrip.verbose,
            "config::Serialize/DeserializeConfigJson 完整往返");
 
     AppConfig partial;
     Expect(DeserializeConfigJson("{\"proxyPort\": 10808, \"extra\": {\"k\": [1,2]}}", partial, err) &&
-               partial.proxyPort == 10808 && partial.listenPort == 34010 && partial.enableIpv6,
+               partial.proxyPort == 10808 && partial.listenPort == 34010 &&
+               partial.enableIpv6 && partial.logAllConnections,
            "config::DeserializeConfigJson 缺失字段默认值回退与未知字段跳过");
     Expect(!DeserializeConfigJson("{broken json", partial, err), "config::DeserializeConfigJson 损坏 JSON 拒绝");
 
@@ -411,6 +414,131 @@ void TestProxyEngineHelpers() {
     Expect(!procs.empty(), "ProcessTracker::ListRunningProcessNames 非空");
 }
 
+void TestRequestRecorder() {
+    Expect(EscapeCsvField("plain.com") == "plain.com", "request_recorder::EscapeCsvField 普通串");
+    Expect(EscapeCsvField("a,b\"c") == "\"a,b\"\"c\"", "request_recorder::EscapeCsvField 逗号与引号转义");
+    Expect(CsvHeaderLine().find("域名") != std::string::npos &&
+               CsvHeaderLine().find("目标IP") != std::string::npos &&
+               CsvHeaderLine().find("端口") != std::string::npos &&
+               CsvHeaderLine().find("进程") != std::string::npos,
+           "request_recorder::CsvHeaderLine 包含四要素表头");
+
+    RequestRecord rec;
+    rec.timestamp = "2026-12-24 14:20:00";
+    rec.action = "PROXY";
+    rec.processName = "curl.exe";
+    rec.pid = 1234;
+    rec.domain = "www.google.com";
+    rec.targetIp = "2001:2::5b";
+    rec.targetPort = 443;
+    rec.protocol = "TLS";
+
+    const std::string csvRow = FormatRequestCsvRow(rec);
+    Expect(csvRow == "2026-12-24 14:20:00,PROXY,curl.exe,1234,www.google.com,2001:2::5b,443,TLS",
+           "request_recorder::FormatRequestCsvRow");
+    const std::string logLine = FormatRequestLogLine(rec);
+    Expect(logLine.find("[PROXY]") != std::string::npos &&
+               logLine.find("curl.exe") != std::string::npos &&
+               logLine.find("domain=www.google.com") != std::string::npos &&
+               logLine.find("ip=2001:2::5b:443") != std::string::npos,
+           "request_recorder::FormatRequestLogLine");
+
+    RequestRecord emptyRec;
+    emptyRec.timestamp = "2026-12-24 14:20:01";
+    emptyRec.action = "BYPASS";
+    emptyRec.targetIp = "1.1.1.1";
+    emptyRec.targetPort = 53;
+    Expect(FormatRequestCsvRow(emptyRec).find(",-,-,") != std::string::npos ||
+               FormatRequestCsvRow(emptyRec).find(",-,1.1.1.1,53,-") != std::string::npos,
+           "request_recorder::FormatRequestCsvRow 空字段占位 '-'");
+
+    const std::string ts = FormatCurrentTimestamp();
+    Expect(ts.size() == 19 && ts[4] == '-' && ts[10] == ' ' && ts[13] == ':',
+           "request_recorder::FormatCurrentTimestamp 格式");
+
+    // RequestRecorder 写入 UTF-8 BOM + 表头 + 追加不重复表头 + 并发安全
+    char tempDir[MAX_PATH] = {0};
+    GetTempPathA(MAX_PATH, tempDir);
+    const std::string csvPath = std::string(tempDir) + "wfp_poc_unit_requests.csv";
+    std::remove(csvPath.c_str());
+
+    std::string err;
+    {
+        RequestRecorder rr;
+        const bool okOpen = rr.Open(csvPath, err);
+        Expect(okOpen && rr.IsOpen() && rr.FilePath() == csvPath,
+               "RequestRecorder::Open 新文件" + (err.empty() ? "" : " err=" + err));
+        Expect(rr.Record(rec) && rr.Count() == 1, "RequestRecorder::Record 首条记录");
+        rr.Close();
+        Expect(!rr.IsOpen(), "RequestRecorder::Close");
+    }
+    {
+        RequestRecorder rr2;
+        const bool okReopen = rr2.Open(csvPath, err);
+        Expect(okReopen, "RequestRecorder::Open 追加模式");
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&rr2, rec, i]() {
+                for (int j = 0; j < 5; ++j) {
+                    RequestRecord r = rec;
+                    r.pid = static_cast<uint32_t>(i * 100 + j);
+                    rr2.Record(r);
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        Expect(rr2.Count() == 20, "RequestRecorder 多线程并发记录计数");
+        rr2.Close();
+    }
+
+    // 读取校验：开头为 UTF-8 BOM，仅 1 条表头，共 1 + 1 + 20 = 22 行
+    std::ifstream ifs(csvPath, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    std::remove(csvPath.c_str());
+    const bool hasBom = content.size() >= 3 &&
+                        static_cast<unsigned char>(content[0]) == 0xEF &&
+                        static_cast<unsigned char>(content[1]) == 0xBB &&
+                        static_cast<unsigned char>(content[2]) == 0xBF;
+    size_t lineCount = 0;
+    for (char c : content) {
+        if (c == '\n') ++lineCount;
+    }
+    size_t headerHits = 0;
+    const std::string hdr = CsvHeaderLine();
+    size_t searchPos = 0;
+    while ((searchPos = content.find(hdr, searchPos)) != std::string::npos) {
+        ++headerHits;
+        searchPos += hdr.size();
+    }
+    Expect(hasBom && headerHits == 1 && lineCount == 22,
+           "RequestRecorder CSV BOM/表头唯一性/总行数校验 (lines=" + std::to_string(lineCount) +
+               " headers=" + std::to_string(headerHits) + ")");
+
+    // ObserveTable 观测去重表测试
+    ObserveTable obs;
+    obs.TrackSyn("k1", 100, "chrome.exe", 10);
+    obs.TrackSyn("k2", 200, "ssh.exe", 20);
+    obs.TrackSyn("k3", 300, "old.exe", 5);
+    Expect(obs.Size() == 3, "ObserveTable::TrackSyn & Size");
+
+    uint32_t pid = 0;
+    std::string pname;
+    Expect(obs.ConsumeForPayload("k1", pid, pname) && pid == 100 && pname == "chrome.exe",
+           "ObserveTable::ConsumeForPayload 首次成功");
+    Expect(!obs.ConsumeForPayload("k1", pid, pname),
+           "ObserveTable::ConsumeForPayload 重复调用返回 false");
+    Expect(!obs.ConsumeOnClose("k1", pid, pname) && obs.Size() == 2,
+           "ObserveTable::ConsumeOnClose 已记录连接不重复补记");
+    Expect(obs.ConsumeOnClose("k2", pid, pname) && pid == 200 && pname == "ssh.exe",
+           "ObserveTable::ConsumeOnClose 未记录连接兜底补记");
+    Expect(obs.CleanupExpired(100, 50) == 1 && obs.Size() == 0,
+           "ObserveTable::CleanupExpired");
+    obs.TrackSyn("k4", 400, "a.exe", 100);
+    obs.Clear();
+    Expect(obs.Size() == 0, "ObserveTable::Clear");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -420,6 +548,7 @@ int main(int argc, char* argv[]) {
     TestProcessRules();
     TestNatTable();
     TestConfig();
+    TestRequestRecorder();
 
     bool runE2e = (argc == 6 && std::string(argv[1]) == "--socks5");
     if (runE2e) {

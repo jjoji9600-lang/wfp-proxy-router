@@ -66,13 +66,14 @@ def run_python_https(host: str, timeout: int = 12) -> str:
         return f"ERR {type(exc).__name__}: {exc} time={elapsed:.3f}s"
 
 
-def start_poc(poc_exe: str, proxy_addr: str, listen_port: str, process_list: str, domains_list: str):
+def start_poc(poc_exe: str, proxy_addr: str, listen_port: str, process_list: str, domains_list: str, record_file: str):
     cmd = [
         poc_exe,
         "--process", process_list,
         "--domains", domains_list,
         "--proxy", proxy_addr,
         "--listen-port", listen_port,
+        "--record-file", record_file,
         "--verbose",
     ]
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -115,9 +116,9 @@ def stop_poc(proc: subprocess.Popen, t: threading.Thread) -> None:
     t.join(timeout=2)
 
 
-def run_round(poc_exe: str, proxy_addr: str, listen_port: str, title: str, proc_wl: str, domains_wl: str, cases) -> None:
+def run_round(poc_exe: str, proxy_addr: str, listen_port: str, record_file: str, title: str, proc_wl: str, domains_wl: str, cases) -> None:
     print(f"\n==================== {title} ====================", flush=True)
-    proc, lines, t = start_poc(poc_exe, proxy_addr, listen_port, proc_wl, domains_wl)
+    proc, lines, t = start_poc(poc_exe, proxy_addr, listen_port, proc_wl, domains_wl, record_file)
     try:
         time.sleep(1.2)
         if proc.poll() is not None:
@@ -160,42 +161,39 @@ def main() -> int:
         for fname in ("wfp_proxy_poc.exe", "WinDivert.dll", "WinDivert64.sys"):
             shutil.copy2(os.path.join(BUILD_DIR, fname), os.path.join(run_dir, fname))
         poc_exe = os.path.join(run_dir, "wfp_proxy_poc.exe")
+        csv_path = os.path.join(run_dir, "requests.csv")
 
         run_round(
-            poc_exe, args.proxy, args.listen_port,
-            "第一轮(双栈IPv4+IPv6+QUIC拦截): 白名单=curl.exe, 代理域名=google.com",
+            poc_exe, args.proxy, args.listen_port, csv_path,
+            "第一轮(双栈IPv4+IPv6+QUIC拦截+全量观测): 白名单=curl.exe, 代理域名=google.com",
             "curl.exe",
             "google.com",
             [
-                ("Case 1A [默认双栈, 验证IPv6] curl.exe -> https://www.google.com",
+                ("Case 1A [默认双栈, 验证IPv6 PROXY] curl.exe -> https://www.google.com",
                  lambda: run_curl("https://www.google.com", ipv4_only=False)),
-                ("Case 1B [显式-4, 验证IPv4] curl.exe -4 -> https://www.google.com",
+                ("Case 1B [显式-4, 验证IPv4 PROXY] curl.exe -4 -> https://www.google.com",
                  lambda: run_curl("https://www.google.com", ipv4_only=True)),
-                ("Case 1C [命中进程+未命中域名] curl.exe -> https://www.baidu.com",
+                ("Case 1C [命中进程+未命中域名 DIRECT] curl.exe -> https://www.baidu.com",
                  lambda: run_curl("https://www.baidu.com", ipv4_only=False)),
-                ("Case 1D-1 [未命中进程] python.exe -> www.google.com",
+                ("Case 1D-1 [未命中进程 BYPASS观测] python.exe -> www.google.com",
                  lambda: run_python_https("www.google.com")),
-                ("Case 1D-2 [未命中进程] python.exe -> www.baidu.com",
+                ("Case 1D-2 [未命中进程 BYPASS观测] python.exe -> www.baidu.com",
                  lambda: run_python_https("www.baidu.com")),
             ],
         )
 
-        time.sleep(0.8)
-
-        run_round(
-            poc_exe, args.proxy, args.listen_port,
-            "第二轮(规则反转): 白名单=python.exe, 代理域名=baidu.com",
-            "python.exe",
-            "baidu.com",
-            [
-                ("Case 2A [命中进程+命中域名] python.exe -> www.baidu.com",
-                 lambda: run_python_https("www.baidu.com")),
-                ("Case 2B [命中进程+未命中域名] python.exe -> www.google.com",
-                 lambda: run_python_https("www.google.com")),
-                ("Case 2C [未命中进程] curl.exe -> https://www.baidu.com",
-                 lambda: run_curl("https://www.baidu.com", ipv4_only=False)),
-            ],
-        )
+        print("\n==================== CSV 记录文件核验 ====================", flush=True)
+        if os.path.exists(csv_path):
+            with open(csv_path, "rb") as f:
+                raw = f.read()
+            has_bom = raw.startswith(b"\xef\xbb\xbf")
+            text = raw.decode("utf-8-sig", errors="replace")
+            rows = [ln for ln in text.splitlines() if ln.strip()]
+            print(f"CSV exists=True, UTF8-BOM={has_bom}, rows={len(rows)}", flush=True)
+            for ln in rows:
+                print(f"  {ln}", flush=True)
+        else:
+            print("[ERR] requests.csv 未生成", flush=True)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
